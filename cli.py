@@ -1,4 +1,5 @@
 import requests
+from requests.auth import AuthBase
 from requests.exceptions import (
     MissingSchema,
     InvalidSchema,
@@ -11,28 +12,14 @@ from requests.exceptions import (
     ReadTimeout,
     TooManyRedirects
 )
-
+from urllib3.util.retry import Retry
+from requests.adapters import HTTPAdapter
 import sys
 import json
-import tomllib
 import argparse
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Union
-from enum import Enum
-from typing import Union
-
-# def pretty_print(data: dict) -> None:
-#     print(json.dumps(data, indent=4))
-
-# API_READ_ACCESS_TOKEN = ""
-
-# API_KEY = ""
-
-# print(response)
-# print(response.status_code)
-# print(type(response.text))
-# pretty_print(json.loads(response.text))
 
 
 
@@ -58,18 +45,6 @@ class APIError(CLIError):
         super().__init__(message)
 
 
-
-# def validate_url_format(url: str):
-#     if not isinstance(url, str) or not url.strip():
-#         raise BadInputError("URL must be a non-empty string.")
-    
-#     parsed = urlparse(url)
-
-#     if parsed.scheme not in ("http", "https"):
-#         raise BadInputError(f"Unsupported schema {parsed.scheme}. Must be http or https.")
-    
-#     if not parsed.netloc:
-#         raise BadInputError("URL has not hostname.")
 
 
 def handle_http_error(exc: HTTPError) -> None:
@@ -101,37 +76,53 @@ def handle_http_error(exc: HTTPError) -> None:
     else:
         raise APIError(f"Unexcepted HTTP error: {status_code}")
 
-
+BASE_URL = "https://api.themoviedb.org"
 
 def make_request(url: str, **kwargs) -> requests.Response:
-    try:
-        response = requests.get(url, timeout=(5, 30), **kwargs)
-        print(response.status_code)
-        # response.raise_for_status()
-        return response
+    retry_strat = Retry(
+        total=5,
+        connect=5,              
+        read=3,                 
+        status=3,                
+        backoff_factor=1,     
+        backoff_max=10,         
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+        raise_on_status=False,
+    )
+    tmdb_adapter = HTTPAdapter(max_retries=retry_strat)
 
-    except MissingSchema as exc:
-        raise BadInputError(f"No schema in URL: {exc}")
-    except InvalidSchema as exc:
-        raise BadInputError(f"Invalid schema in URL: {exc}")
-    except InvalidURL as exc:
-        raise BadInputError(f"Invalid URL: {exc}")
-    except InvalidHeader as exc:
-        raise BadInputError(f"Invalid headers provided: {exc}")
-    
-    except SSLError as exc:
-        raise NetworkError(f"TLS/SSL failure: {exc}")
-    except ConnectTimeout as exc:
-        raise NetworkError(f"Connection timed out (TCP layer): {exc}")
-    except ReadTimeout as exc:
-        raise NetworkError(f"Server accepted connection but didn't respond: {exc}")
-    except ConnectionError as exc:
-        raise NetworkError(f"Network error: {exc}")
-    except TooManyRedirects as exc:
-        raise NetworkError(f"Redirect loop detected: {exc}")
+    with requests.Session() as session:
+        session.mount(BASE_URL, tmdb_adapter)
 
-    except HTTPError as exc:
-        handle_http_error(exc)
+        try:
+            response = session.get(url, **kwargs)
+            print(response.status_code)
+            response.raise_for_status()
+            return response
+
+        except MissingSchema as exc:
+            raise BadInputError(f"No schema in URL: {exc}")
+        except InvalidSchema as exc:
+            raise BadInputError(f"Invalid schema in URL: {exc}")
+        except InvalidURL as exc:
+            raise BadInputError(f"Invalid URL: {exc}")
+        except InvalidHeader as exc:
+            raise BadInputError(f"Invalid headers provided: {exc}")
+        
+        except SSLError as exc:
+            raise NetworkError(f"TLS/SSL failure: {exc}")
+        except ConnectTimeout as exc:
+            raise NetworkError(f"Connection timed out (TCP layer): {exc}")
+        except ReadTimeout as exc:
+            raise NetworkError(f"Server accepted connection but didn't respond: {exc}")
+        except ConnectionError as exc:
+            raise NetworkError(f"Network error: {exc}")
+        except TooManyRedirects as exc:
+            raise NetworkError(f"Redirect loop detected: {exc}")
+
+        except HTTPError as exc:
+            handle_http_error(exc)
     
 def str_to_bool(value: str) -> bool:
     if value.lower() in {"true", "1", "yes"}:
@@ -142,9 +133,16 @@ def str_to_bool(value: str) -> bool:
         raise BadInputError(f"Invalid boolean: {value}")
 
 
+class TokenAuth(AuthBase):
+	def __init__(self, token: str) -> None:
+		self.token = token
+	
+	def __call__(self, request):
+		request.headers["Authorization"] = f"Bearer {self.token}"
+		return request
+
 
 def get_movie_watchlist(
-    account_id: str,
     token: str,
     language: str, 
     page: int, 
@@ -154,11 +152,10 @@ def get_movie_watchlist(
     url = url + "created_at.asc" if sort_asc else url + "created_at.desc"
 
     headers = {
-        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json"
     }
 
-    response = make_request(url, headers=headers)
+    response = make_request(url, headers=headers,auth=TokenAuth(token))
 
     watchlist = json.loads(response.text)
     if len(watchlist["results"]) == 0:
@@ -172,21 +169,19 @@ def get_movie_watchlist(
 
 
 def get_tv_watchlist(
-    account_id: str,
     token: str,
     language: str = "en-US", 
     page: int = 1, 
     sort_asc: bool = True   
 ) -> None:
-    url = f"https://api.themoviedb.org/3/account/{account_id}/watchlist/tv?language={language}&page={page}&sort_by="
+    url = f"https://api.themoviedb.org/3/account/me/watchlist/tv?language={language}&page={page}&sort_by="
     url = url + "created_at.asc" if sort_asc else url + "created_at.desc"
 
     headers = {
-        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json"
     }
 
-    response = make_request(url, headers=headers)
+    response = make_request(url, headers=headers, auth=TokenAuth(token))
 
     watchlist = json.loads(response.text)
     if len(watchlist["results"]) == 0:
@@ -200,21 +195,19 @@ def get_tv_watchlist(
 
 
 def get_movie_favorite(
-    account_id: str,
     token: str,
     language: str = "en-US", 
     page: int = 1, 
     sort_asc: bool = True
 ) -> None:
-    url = f"https://api.themoviedb.org/3/account/{account_id}/favorite/movies?language={language}&page={page}&sort_by="
+    url = f"https://api.themoviedb.org/3/account/me/favorite/movies?language={language}&page={page}&sort_by="
     url = url + "created_at.asc" if sort_asc else url + "created_at.desc"
 
     headers = {
-        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json"
     }
 
-    response = make_request(url, headers=headers)
+    response = make_request(url, headers=headers, auth=TokenAuth(token))
 
     watchlist = json.loads(response.text)
     if len(watchlist["results"]) == 0:
@@ -228,21 +221,19 @@ def get_movie_favorite(
 
 
 def get_tv_favorite(
-    account_id: str,
     token: str,
     language: str = "en-US", 
     page: int = 1, 
     sort_asc: bool = True
 ) -> None:
-    url = f"https://api.themoviedb.org/3/account/{account_id}/favorite/tv?language={language}&page={page}&sort_by="
+    url = f"https://api.themoviedb.org/3/account/me/favorite/tv?language={language}&page={page}&sort_by="
     url = url + "created_at.asc" if sort_asc else url + "created_at.desc"
 
     headers = {
-        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json"
     }
 
-    response = make_request(url, headers=headers)
+    response = make_request(url, headers=headers, auth=TokenAuth(token))
 
     watchlist = json.loads(response.text)
     if len(watchlist["results"]) == 0:
@@ -254,30 +245,8 @@ def get_tv_favorite(
         print(f"Show Id: {show["id"]}\nShow Title: {show["name"]}\n")
 
 
-@dataclass
-class Config:
-    account_id: str
-    token: str
-
-
-# def read_config(filename: str) -> Config:
-#     try:
-#         with open(filename, "rb") as file:
-#             data = tomllib.load(file)
-#     except tomllib.TOMLDecodeError as exc:
-#         raise BadInputError(f"Invalid TOML file: {exc}")
-    
-#     try:
-#         return Config(
-#             account_id=data["Account"]["account_id"],
-#             token=data["Account"]["token"]
-#         )
-#     except KeyError as exc:
-#         raise BadInputError(f"Missing config key: {exc}")
-
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--account_id", type=str, required=True, help="Add account id")
     parser.add_argument("--token", type=str, required=True, help="Add read access api token")
     parser.add_argument("--language", type=str, default="en-US", help="Filter by language code")
     parser.add_argument("--page", type=int, default=1, help="Page number")
@@ -321,7 +290,6 @@ def main():
     try:
         args = parser.parse_args()
         args.func(
-            account_id=args.account_id,
             token=args.token,
             language=args.language,
             page=args.page,
